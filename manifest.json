@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "SF19 Assist (Chess.com + Lichess)",
-  "version": "2.6.0",
-  "description": "History-aware Stockfish 19 move hints + ECO opening lookup for Chess.com and Lichess. Manifest V3.",
+  "version": "2.12.0",
+  "description": "Verified-history Stockfish 19 move hints + optional Auto Play Best Move for Chess.com and Lichess. Manifest V3.",
   "permissions": [
     "storage",
     "offscreen"

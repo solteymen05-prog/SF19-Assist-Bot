@@ -1,7 +1,11 @@
 (() => {
   'use strict';
 
-  const POLL_MS = 35;
+  const POLL_MS = 20; // base timer; Auto Play samples every tick
+  // Without Auto Play the board is sampled every IDLE_POLL_DIVISOR-th tick
+  // (~60 ms). Reading the DOM 50x per second on a busy chess page is wasteful
+  // and was the dominant CPU cost of the extension.
+  const IDLE_POLL_DIVISOR = 3;
   const START_PLACEMENT = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
   const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
   const START_KEY = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -';
@@ -222,43 +226,74 @@
     return null;
   }
 
+  // Alien Gambit priority. openings.json marks the preferred White move of each
+  // Alien Gambit line with a "pri" string: c = Caro-Kann, f = French,
+  // s = Scandinavian. Remove a letter here to stop that family from being
+  // preferred (its positions are still named). Set to '' to turn the priority off.
+  const ALIEN_PRIORITY = 'cfs';
+
+  function hasActivePriority(op) {
+    if (!op || typeof op.pri !== 'string') return false;
+    for (const ch of op.pri) if (ALIEN_PRIORITY.indexOf(ch) >= 0) return true;
+    return false;
+  }
+
   /**
    * The opening book only maps positions to opening names, it has no moves.
    * A book move is therefore derived: a legal move whose resulting position is
-   * itself in the book. It is returned only when exactly ONE such move exists;
-   * with several candidates the book cannot say which is best, so the engine
-   * decides.
+   * itself in the book.
+   *  - Black: returned only when exactly ONE such move exists. Positions added
+   *    for the Alien Gambit (op.alien) are ignored for Black: the gambit is a
+   *    White weapon, and Black must not be steered into accepting it by a book
+   *    entry that only exists to name those positions.
+   *  - White: if exactly ONE candidate is a preferred (priority) Alien Gambit
+   *    move it wins over the other book moves; with no priority candidate the
+   *    rule is the same as for Black (a single candidate, otherwise the engine).
+   *  - More than one priority candidate is treated as ambiguous (engine decides).
    */
   function bookMoveFor(fen) {
     if (!SF || !openingsBook) return null;
     const pos = SF.parseFen(fen);
     if (!pos) return null;
-    let hit = null;
+    const hits = [];
     for (const mv of SF.legalMoves(pos)) {
       const op = lookupOpening(SF.toFen(SF.applyMove(pos, mv)));
       if (!op) continue;
-      if (hit) return null; // ambiguous
-      hit = { move: mv.uci, op };
+      if (pos.turn === 'b' && op.alien) continue;
+      hits.push({ move: mv.uci, op });
     }
-    return hit;
+    if (pos.turn === 'w' && ALIEN_PRIORITY) {
+      const preferred = hits.filter((h) => hasActivePriority(h.op));
+      if (preferred.length === 1) return preferred[0];
+      if (preferred.length > 1) return null; // ambiguous priority: let the engine decide
+    }
+    return hits.length === 1 ? hits[0] : null;
   }
 
   // ======================================================================
   // Settings + panel
   // ======================================================================
-  const settings = { on: true, color: 'auto' };
+  const settings = { on: true, color: 'auto', autoPlay: false };
   try {
     chrome.storage.local.get(['sfx'], (r) => {
-      if (r && r.sfx) Object.assign(settings, r.sfx);
+      const saved = r && r.sfx;
+      if (saved && typeof saved === 'object') {
+        // Whitelist + validate. Auto Play is deliberately NEVER restored:
+        // it must be switched on explicitly on every page load, otherwise a
+        // stale `true` from an earlier session would silently start moving
+        // pieces.
+        if (typeof saved.on === 'boolean') settings.on = saved.on;
+        if (saved.color === 'auto' || saved.color === 'white' || saved.color === 'black') settings.color = saved.color;
+      }
       refreshButtons();
     });
   } catch (e) {}
 
   function saveSettings() {
-    try { chrome.storage.local.set({ sfx: settings }); } catch (e) {}
+    try { chrome.storage.local.set({ sfx: { on: settings.on, color: settings.color } }); } catch (e) {}
   }
 
-  let panel = null, statusEl = null, openEl = null, onBtn = null, colorBtn = null;
+  let panel = null, statusEl = null, openEl = null, onBtn = null, colorBtn = null, autoBtn = null;
 
   function ensurePanel() {
     if (panel && document.documentElement.contains(panel)) return;
@@ -274,10 +309,11 @@
     Object.assign(openEl.style, { opacity: '0.9', fontSize: '11px' });
     onBtn = document.createElement('button');
     colorBtn = document.createElement('button');
-    for (const b of [onBtn, colorBtn]) {
+    autoBtn = document.createElement('button');
+    for (const b of [onBtn, colorBtn, autoBtn]) {
       Object.assign(b.style, {
         font: 'inherit', color: '#fff', background: '#444', border: '0',
-        borderRadius: '8px', padding: '3px 7px',
+        borderRadius: '8px', padding: '3px 7px', cursor: 'pointer',
       });
     }
     onBtn.addEventListener('click', () => {
@@ -292,7 +328,16 @@
       forceRefresh();
       refreshButtons();
     });
-    panel.append(statusEl, openEl, onBtn, colorBtn);
+    autoBtn.title = 'Auto Play Best Move: play only the final, verified engine move when it is your turn.';
+    autoBtn.addEventListener('click', () => {
+      settings.autoPlay = !settings.autoPlay;
+      saveSettings();
+      cancelAutoPlay();
+      autoPlayedTokens.clear();
+      forceRefresh();
+      refreshButtons();
+    });
+    panel.append(statusEl, openEl, onBtn, colorBtn, autoBtn);
     document.documentElement.appendChild(panel);
     refreshButtons();
   }
@@ -301,6 +346,11 @@
     if (!panel) return;
     onBtn.textContent = settings.on ? 'ON' : 'OFF';
     colorBtn.textContent = 'Me: ' + settings.color;
+    if (autoBtn) {
+      autoBtn.textContent = settings.autoPlay ? 'Auto Play: ON' : 'Auto Play: OFF';
+      autoBtn.style.background = settings.autoPlay ? '#176b35' : '#444';
+      autoBtn.setAttribute('aria-pressed', settings.autoPlay ? 'true' : 'false');
+    }
   }
 
   function setStatus(t) {
@@ -327,9 +377,23 @@
       'input[name="fen"]',
       '.copyable',
     ];
+    const seen = new Set();
     for (const sel of selectors) {
       const els = document.querySelectorAll(sel);
       for (const el of els) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        // Hidden copy widgets can retain an older variation's FEN. Prefer only
+        // visible, on-screen fields; board placement is checked again below.
+        if (el.getBoundingClientRect) {
+          const rect = el.getBoundingClientRect();
+          if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+        }
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        if (view && typeof view.getComputedStyle === 'function') {
+          const style = view.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+        }
         const v = (el.value || el.textContent || '').trim();
         if (/^[rnbqkpRNBQKP1-8]+\/[rnbqkpRNBQKP1-8/]+ [wb] /.test(v)) return v;
       }
@@ -385,8 +449,41 @@
   // ======================================================================
   // Chess.com board reading
   // ======================================================================
+  function isVisibleBoardCandidate(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width < 80 || rect.height < 80) return false;
+    const ratio = rect.width / rect.height;
+    if (ratio < 0.75 || ratio > 1.33) return false;
+    // A measurable rectangle is not enough: hidden tabs can retain layout.
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (view && typeof view.getComputedStyle === 'function') {
+      const style = view.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' ||
+          style.visibility === 'collapse' || Number(style.opacity) === 0) return false;
+    }
+    return true;
+  }
+
+  function findLargestVisibleBoard(selector) {
+    const candidates = Array.from(document.querySelectorAll(selector) || []);
+    let best = null;
+    let bestArea = 0;
+    for (const el of candidates) {
+      if (!isVisibleBoardCandidate(el)) continue;
+      const rect = el.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      if (area > bestArea) { best = el; bestArea = area; }
+    }
+    // Do not fall back to a hidden first match when candidates were present but
+    // none was visibly renderable. A null board is safer than stale analysis.
+    if (candidates.length) return best;
+    const fallback = document.querySelector(selector);
+    return isVisibleBoardCandidate(fallback) ? fallback : null;
+  }
+
   function findBoardChessCom() {
-    return document.querySelector('wc-chess-board, chess-board');
+    return findLargestVisibleBoard('wc-chess-board, chess-board');
   }
 
   function readBoardChessCom(board) {
@@ -425,7 +522,7 @@
   // Lichess (Chessground)
   // ======================================================================
   function findBoardLichess() {
-    return document.querySelector('cg-board');
+    return findLargestVisibleBoard('cg-board');
   }
 
   function detectLichessFlipped(board) {
@@ -441,7 +538,7 @@
       if (topText === '1') return true;
       if (topText === '8') return false;
     }
-    return false;
+    return null; // Unknown orientation must not be guessed.
   }
 
   function roleToFenChar(role, color) {
@@ -496,7 +593,9 @@
     });
 
     const hl = [];
-    board.querySelectorAll('square.last-move, square.selected').forEach((el) => {
+    // Selection is a UI interaction, not a chess move. Only last-move squares
+    // participate in en-passant detection and the stable position identity.
+    board.querySelectorAll('square.last-move').forEach((el) => {
       let key = el.cgKey || el.getAttribute('data-key') || (el.dataset && el.dataset.key);
       if (key && /^[a-h][1-8]$/.test(key)) {
         hl.push({ f: key.charCodeAt(0) - 97, r: +key[1] - 1 });
@@ -620,6 +719,10 @@
   // Engine link
   // ======================================================================
   let port = null;
+  let errorStreak = 0;
+  let retryNotBefore = 0;
+  let tickCount = 0;
+  let pollTimer = null;
   let reqId = 0;
   let lastKey = '';
   let stable = 0;
@@ -638,6 +741,321 @@
   let ponderKey = '';
   let oppLabel = '';
   let currentFenRef = null;
+  let myColorRef = null;
+  let autoTurnReliableRef = false;
+  let autoPlayTimer = null;
+  let autoPlayWatchdog = null;
+  let autoPlayPending = null;
+  let autoPlaySequence = 0;
+  let autoPlayNotice = '';
+  let autoPlayNoticePlacement = '';
+  const autoPlayedTokens = new Set();
+
+  // ----------------------------------------------------------------------
+  // Auto Play Best Move
+  // ----------------------------------------------------------------------
+  // This deliberately waits for the final `best` engine message. LIVE search
+  // updates can change, so they must never be submitted to the board.
+  function cancelAutoPlay() {
+    if (autoPlayTimer !== null) clearTimeout(autoPlayTimer);
+    if (autoPlayWatchdog !== null) clearTimeout(autoPlayWatchdog);
+    autoPlayTimer = null;
+    autoPlayWatchdog = null;
+    autoPlayPending = null;
+    autoPlaySequence++;
+  }
+
+  function rememberAutoPlayToken(token) {
+    autoPlayedTokens.add(token);
+    while (autoPlayedTokens.size > 128) {
+      autoPlayedTokens.delete(autoPlayedTokens.values().next().value);
+    }
+  }
+
+  function squareCenterClient(board, flipped, algebraic) {
+    if (!board || !/^[a-h][1-8]$/.test(String(algebraic || ''))) return null;
+    const file = algebraic.charCodeAt(0) - 97;
+    const rank = Number(algebraic[1]) - 1;
+    if (!inb(rank, file)) return null;
+    const rect = board.getBoundingClientRect();
+    if (!rect || rect.width < 80 || rect.height < 80) return null;
+    const col = flipped ? 7 - file : file;
+    const row = flipped ? rank : 7 - rank;
+    return {
+      x: rect.left + (col + 0.5) * rect.width / 8,
+      y: rect.top + (row + 0.5) * rect.height / 8,
+    };
+  }
+
+  function dispatchSquareClick(board, x, y) {
+    let target = null;
+    try { target = document.elementFromPoint ? document.elementFromPoint(x, y) : null; } catch (_) {}
+    if (target && target !== board && !board.contains(target)) return false;
+    if (!target) target = board;
+    if (!target || typeof target.dispatchEvent !== 'function') return false;
+    const base = {
+      bubbles: true, cancelable: true, view: window,
+      clientX: x, clientY: y, screenX: x, screenY: y,
+      button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+      width: 1, height: 1,
+    };
+    let sent = false;
+    // Pointer listeners are used by modern board widgets. Mouse events are
+    // also emitted for boards that still bind the desktop mouse event path.
+    if (typeof PointerEvent === 'function') {
+      try { target.dispatchEvent(new PointerEvent('pointerdown', { ...base, buttons: 1 })); sent = true; } catch (_) {}
+      try { target.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 })); sent = true; } catch (_) {}
+    }
+    if (typeof MouseEvent === 'function') {
+      try { target.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1 })); sent = true; } catch (_) {}
+      try { target.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0 })); sent = true; } catch (_) {}
+      try { target.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0 })); sent = true; } catch (_) {}
+    } else if (!sent && typeof target.click === 'function') {
+      try { target.click(); sent = true; } catch (_) {}
+    }
+    return sent;
+  }
+
+  function visiblePromotionChoice(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width < 3 || r.height < 3) return false;
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (view && typeof view.getComputedStyle === 'function') {
+      const s = view.getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
+    }
+    return true;
+  }
+
+  function tryClickPromotion(promoChar) {
+    const role = ({ q: 'queen', r: 'rook', b: 'bishop', n: 'knight' })[promoChar];
+    if (!role) return false;
+    const selectors = [
+      '.promotion-piece', '.promotion-choices piece', '.promotion piece',
+      '.promotion-choice', '[data-promotion]',
+    ];
+    const seen = new Set();
+    for (const selector of selectors) {
+      for (const el of Array.from(document.querySelectorAll(selector) || [])) {
+        if (!el || seen.has(el)) continue;
+        seen.add(el);
+        const cls = String(el.className || '').toLowerCase();
+        const data = String(el.getAttribute && (el.getAttribute('data-promotion') || el.getAttribute('data-piece') || el.getAttribute('data-role')) || '').toLowerCase();
+        const inPromotion = cls.includes('promotion') || !!(el.closest && el.closest('.promotion, .promotion-choices'));
+        if (!inPromotion || !(cls.includes(role) || data === role || data === promoChar)) continue;
+        if (!visiblePromotionChoice(el)) continue;
+        const r = el.getBoundingClientRect();
+        return dispatchSquareClick(el, r.left + r.width / 2, r.top + r.height / 2);
+      }
+    }
+    return false;
+  }
+
+  function autoPlayPositionStillMatches(p) {
+    if (!p || !settings.on || !settings.autoPlay || p.reqId !== reqId ||
+        expectKey !== p.key || currentFenRef !== p.fen || !autoTurnReliableRef ||
+        myColorRef !== p.myColor || p.myColor !== p.turn || boardRef !== p.board) return false;
+    if (!document.documentElement.contains(p.board) || !isVisibleBoardCandidate(p.board)) return false;
+    const expected = SF && SF.parseFen(p.fen);
+    if (!expected) return false;
+    let snap;
+    try { snap = readBoard(p.board); } catch (_) { return false; }
+    if (!snap || snap.flipped !== p.flipped || placementOf(snap.g) !== placementOf(expected.g)) return false;
+
+    const pageFen = readPageFen();
+    const pageParsed = pageFen ? parseFenToGrid(pageFen) : null;
+    if (pageParsed && placementOf(pageParsed.g) === placementOf(snap.g)) {
+      if (!SF || SF.positionKey(pageFen) !== p.key || pageParsed.turn !== p.turn) return false;
+    } else {
+      const freshTurn = detectTurnFromDom(p.myColor, snap);
+      if (!freshTurn || freshTurn !== p.turn) return false;
+    }
+
+    const pageFenKey = pageFen ? pageFen.trim().split(/\s+/).join(' ') : '';
+    const freshRawKey = [
+      placementOf(snap.g), snap.plies,
+      snap.hl.map((h) => h.f + '' + h.r).join(','),
+      snap.flipped, settings.color, pageFenKey,
+    ].join('|');
+    return freshRawKey === p.rawKey && freshRawKey === lastKey;
+  }
+
+  function finishAutoPlayPending(p, result, reason) {
+    if (autoPlayPending !== p) return;
+    if (autoPlayWatchdog !== null) clearTimeout(autoPlayWatchdog);
+    autoPlayWatchdog = null;
+    autoPlayPending = null;
+    if (result === true) {
+      autoPlayNotice = 'AUTO OK ' + fmtMove(p.move);
+      autoPlayNoticePlacement = p.afterPlacement;
+      setStatus(autoPlayNotice);
+    } else {
+      autoPlayNotice = '';
+      autoPlayNoticePlacement = '';
+      // A board that advanced before the expected frame was observed is not
+      // proof of failure: the page may have animated or advanced rapidly.
+      // Keep that distinct from a move that left the board unchanged.
+      setStatus((result === 'unverified' ? 'AUTO UNVERIFIED · ' : 'AUTO NOT CONFIRMED · ') +
+        (reason || fmtMove(p.move)));
+    }
+  }
+
+  function autoPlayFenShowsPlacement(fen, expectedPlacement) {
+    if (!SF || !fen || !expectedPlacement) return false;
+    const pos = SF.parseFen(fen);
+    return !!pos && placementOf(pos.g) === expectedPlacement;
+  }
+
+  function autoPlayFenShowsResult(p, fen) {
+    if (!SF || !p || !fen) return false;
+    const pos = SF.parseFen(fen);
+    // Piece placement is the observable result of the submitted legal move.
+    // FEN castling / en-passant metadata can be absent or stale on live pages;
+    // move counters are not part of visible board state at all.
+    return !!pos && placementOf(pos.g) === p.afterPlacement;
+  }
+
+  function autoPlayBoardPlacement(p) {
+    if (!p || !p.board || !document.documentElement.contains(p.board) ||
+        !isVisibleBoardCandidate(p.board)) return null;
+    try {
+      const snap = readBoard(p.board);
+      if (!snap || snap.flipped !== p.flipped) return null;
+      return placementOf(snap.g);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function autoPlayHistoryConfirms(p) {
+    if (!p || !p.historyRootAtSubmit || historyRootFen !== p.historyRootAtSubmit ||
+        !Array.isArray(historyMoves)) return false;
+    return historyMoves[p.historyMoveCountAtSubmit] === p.move;
+  }
+
+  function confirmAutoPlayPosition(fen) {
+    if (!SF || !fen) return;
+    const pos = SF.parseFen(fen);
+    const placement = pos ? placementOf(pos.g) : null;
+    if (autoPlayNoticePlacement && placement !== autoPlayNoticePlacement) {
+      autoPlayNotice = '';
+      autoPlayNoticePlacement = '';
+    }
+    const p = autoPlayPending;
+    if (!p || !p.sent) return;
+    if (placement === p.afterPlacement) {
+      finishAutoPlayPending(p, true);
+    }
+    // Do not reject on a transient or intermediate frame. Chess.com / Lichess
+    // can expose animation states before the final piece placement is stable.
+  }
+
+  function maybeAutoPlayBestMove(move, message) {
+    if (!settings.on || !settings.autoPlay || !SF || !currentFenRef ||
+        !autoTurnReliableRef || !myColorRef || autoPlayPending) return;
+    if (!message || message.type !== 'best' || expectKey === '*' || !expectKey) return;
+    const expectedKey = SF.positionKey(currentFenRef);
+    if (!expectedKey || expectedKey !== expectKey) return;
+    const token = [reqId, lastKey, expectedKey].join('|');
+    if (autoPlayedTokens.has(token)) return;
+    const nextFen = SF.applyUci(currentFenRef, move);
+    if (!nextFen) return;
+    const before = SF.parseFen(currentFenRef);
+    if (!before || before.turn !== myColorRef) return;
+
+    const p = {
+      reqId, key: expectedKey, fen: currentFenRef, rawKey: lastKey,
+      board: boardRef, flipped: flippedRef, myColor: myColorRef,
+      turn: before.turn, move, afterKey: SF.positionKey(nextFen),
+      afterPlacement: placementOf(SF.parseFen(nextFen).g),
+      beforePlacement: placementOf(before.g),
+      historyRootAtSubmit: historyRootFen,
+      historyMoveCountAtSubmit: historyMoves.length,
+      token, sent: false, sequence: ++autoPlaySequence,
+    };
+    autoPlayPending = p;
+    autoPlayTimer = setTimeout(() => {
+      autoPlayTimer = null;
+      if (autoPlayPending !== p || p.sequence !== autoPlaySequence) return;
+      if (!autoPlayPositionStillMatches(p)) {
+        autoPlayPending = null;
+        setStatus('AUTO PAUSED · position changed or turn unverified');
+        return;
+      }
+      const from = squareCenterClient(p.board, p.flipped, move.slice(0, 2));
+      const to = squareCenterClient(p.board, p.flipped, move.slice(2, 4));
+      if (!from || !to || !dispatchSquareClick(p.board, from.x, from.y)) {
+        autoPlayPending = null;
+        setStatus('AUTO FAILED · board input unavailable');
+        return;
+      }
+      // A separate task lets the board's selection handler commit before the
+      // destination event. This is the shortest reliable hand-off interval.
+      autoPlayTimer = setTimeout(() => {
+        autoPlayTimer = null;
+        if (autoPlayPending !== p || p.sequence !== autoPlaySequence) return;
+        if (!settings.on || !settings.autoPlay || !document.documentElement.contains(p.board) ||
+            !isVisibleBoardCandidate(p.board)) {
+          autoPlayPending = null;
+          return;
+        }
+        let now;
+        try { now = readBoard(p.board); } catch (_) { now = null; }
+        if (!now || placementOf(now.g) !== placementOf(before.g) || now.flipped !== p.flipped) {
+          autoPlayPending = null;
+          setStatus('AUTO PAUSED · board changed before destination');
+          return;
+        }
+        const pageFenNow = readPageFen();
+        const pageParsedNow = pageFenNow ? parseFenToGrid(pageFenNow) : null;
+        const currentTurnNow = pageParsedNow && placementOf(pageParsedNow.g) === placementOf(now.g)
+          ? (SF.positionKey(pageFenNow) === p.key ? pageParsedNow.turn : null)
+          : detectTurnFromDom(p.myColor, now);
+        if (p.reqId !== reqId || currentFenRef !== p.fen || currentTurnNow !== p.turn ||
+            !settings.on || !settings.autoPlay) {
+          autoPlayPending = null;
+          setStatus('AUTO PAUSED · turn or position changed before destination');
+          return;
+        }
+        const freshTo = squareCenterClient(p.board, p.flipped, move.slice(2, 4));
+        if (!freshTo || !dispatchSquareClick(p.board, freshTo.x, freshTo.y)) {
+          autoPlayPending = null;
+          setStatus('AUTO FAILED · destination input unavailable');
+          return;
+        }
+        p.sent = true;
+        rememberAutoPlayToken(p.token);
+        setStatus('AUTO SENT ' + fmtMove(move));
+        if (move.length === 5) {
+          autoPlayTimer = setTimeout(() => {
+            autoPlayTimer = null;
+            if (autoPlayPending !== p || p.sequence !== autoPlaySequence) return;
+            if (!tryClickPromotion(move[4])) {
+              // A queen promotion may be handled automatically by the site.
+              // The expected resulting position check below decides whether
+              // the requested promotion actually landed.
+            }
+          }, 0);
+        }
+        // Positive confirmation is immediate when the expected placement is
+        // observed. The longer watchdog only affects failure reporting; it
+        // avoids false negatives from page animation and background throttling.
+        autoPlayWatchdog = setTimeout(() => {
+          autoPlayWatchdog = null;
+          if (autoPlayPending !== p) return;
+          const livePlacement = autoPlayBoardPlacement(p);
+          if (livePlacement === p.afterPlacement || autoPlayHistoryConfirms(p)) {
+            finishAutoPlayPending(p, true);
+          } else if (livePlacement === p.beforePlacement) {
+            finishAutoPlayPending(p, false, 'board unchanged; site may have ignored the input');
+          } else {
+            finishAutoPlayPending(p, 'unverified', 'board advanced before confirmation');
+          }
+        }, 2600);
+      }, 0);
+    }, 0);
+  }
 
   // Keep the complete observed game line. Stockfish's repetition logic only
   // works when UCI receives the moves from the game's root, not a lone FEN.
@@ -671,8 +1089,16 @@
 
   function extractSanToken(node) {
     if (!node) return null;
-    const raw = String(node.getAttribute && (node.getAttribute('data-san') || node.getAttribute('san')) || node.textContent || '').trim();
+    let raw = String(node.getAttribute && (node.getAttribute('data-san') || node.getAttribute('san')) || node.textContent || '').trim();
     if (!raw) return null;
+    // Chess.com can render the piece letter as an icon (<span data-figurine="N">)
+    // so that textContent holds only the destination square ("f3" for Nf3).
+    // Re-attach the letter, otherwise a knight move reads as a pawn move.
+    if (typeof node.querySelector === 'function' && !/^[KQRBNO0]/.test(raw)) {
+      const fig = node.querySelector('[data-figurine]');
+      const letter = fig && fig.getAttribute && fig.getAttribute('data-figurine');
+      if (letter && /^[KQRBN]$/.test(letter)) raw = letter + raw;
+    }
     const tokens = raw.match(/(?:O-O-O|O-O|0-0-0|0-0|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?)[+#]?/g);
     if (!tokens || !tokens.length) return null;
     return tokens[tokens.length - 1].replace(/0/g, 'O');
@@ -702,7 +1128,19 @@
     if (!tokens.length) return null;
     const replay = SF.replaySan(START_FEN, tokens);
     if (!replay || SF.positionKey(replay.fen) !== SF.positionKey(targetFen)) return null;
-    return replay.moves;
+    return { moves: replay.moves, fen: replay.fen };
+  }
+
+  function halfmoveOfFen(fen) {
+    const p = String(fen || '').trim().split(/\s+/);
+    return p.length >= 5 && /^\d+$/.test(p[4]) ? Number(p[4]) : null;
+  }
+
+  function fenWithHalfmove(fen, hm) {
+    const p = String(fen || '').trim().split(/\s+/);
+    if (p.length !== 6 || !Number.isInteger(hm) || hm < 0) return fen;
+    p[4] = String(hm);
+    return p.join(' ');
   }
 
   function saveHistorySnapshot(ply, fen) {
@@ -723,34 +1161,45 @@
     saveHistorySnapshot(ply, fen);
   }
 
-  function updateHistory(fen, ply) {
-    if (!SF || !fen) return;
+  /**
+   * Tracks the observed game line and returns the FEN to use for this sample.
+   * A board cannot show the halfmove clock, so unless the page supplied an
+   * authoritative FEN the clock is derived HERE from the verified move line
+   * (reset on pawn move / capture, +1 otherwise) - the same rule the engine
+   * side uses when it pre-analyses opponent replies. If both sides did not use
+   * the same clock, the pre-analysed cache key would never match the real
+   * position and the instant answer would silently be lost.
+   */
+  function updateHistory(fen, ply, authoritative) {
+    if (!SF || !fen) return fen;
     const nowKey = SF.positionKey(fen);
-    if (!nowKey) return;
+    if (!nowKey) return fen;
     const lastKey = lastHistoryFen ? SF.positionKey(lastHistoryFen) : null;
     if (nowKey === lastKey) {
-      lastHistoryFen = fen; // refresh counters without adding a move
+      if (!authoritative) fen = fenWithHalfmove(fen, halfmoveOfFen(lastHistoryFen));
+      lastHistoryFen = fen; // refresh without adding a move
       if (ply !== null) lastHistoryPly = ply;
       saveHistorySnapshot(ply, fen);
-      return;
+      return fen;
     }
 
     // A true new game starts with the normal initial position.
     if (nowKey === START_KEY && (ply === 0 || ply === null)) {
       resetHistory(START_FEN, 0);
-      return;
+      return authoritative ? fen : fenWithHalfmove(fen, 0);
     }
 
     // Browsing to a previously seen ply restores its exact branch history.
     if (ply !== null && historySnapshots.has(ply)) {
       const snap = historySnapshots.get(ply);
       if (SF.positionKey(snap.fen) === nowKey) {
+        if (!authoritative) fen = fenWithHalfmove(fen, halfmoveOfFen(snap.fen));
         historyRootFen = snap.rootFen;
         historyMoves = snap.moves.slice();
         lastHistoryFen = fen;
         lastHistoryPly = ply;
         saveHistorySnapshot(ply, fen);
-        return;
+        return fen;
       }
     }
 
@@ -762,28 +1211,34 @@
     const consecutive = ply === null || lastHistoryPly === null || ply === expectedNextPly;
     const uci = lastHistoryFen && consecutive ? findMoveBetween(lastHistoryFen, fen) : null;
     if (uci && historyRootFen) {
+      if (!authoritative) {
+        const advanced = SF.applyUci(lastHistoryFen, uci);
+        fen = fenWithHalfmove(fen, halfmoveOfFen(advanced));
+      }
       historyMoves.push(uci);
       lastHistoryFen = fen;
       lastHistoryPly = ply;
       saveHistorySnapshot(ply, fen);
-      return;
+      return fen;
     }
 
     // On pages that expose the move list, recover the selected main line and
     // validate it by replaying SAN from the standard initial position.
     const recovered = recoverHistoryFromMoveList(fen, ply);
     if (recovered) {
+      if (!authoritative) fen = fenWithHalfmove(fen, halfmoveOfFen(recovered.fen));
       historyRootFen = START_FEN;
-      historyMoves = recovered;
+      historyMoves = recovered.moves;
       lastHistoryFen = fen;
       lastHistoryPly = ply;
       saveHistorySnapshot(ply, fen);
-      return;
+      return fen;
     }
 
     // If the user jumped into a game before the extension observed its earlier
     // moves, start an honest partial line here. Never fabricate unknown moves.
     resetHistory(fen, ply);
+    return fen;
   }
 
   function buildPositionCommand(fen) {
@@ -807,16 +1262,77 @@
       port = null;
       return;
     }
+    const thisPort = port;
     port.onMessage.addListener(onEngineMsg);
-    port.onDisconnect.addListener(() => {
-      port = null;
-      setTimeout(() => { if (!port) connect(); }, 400);
-    });
+    port.onDisconnect.addListener(() => portLost(thisPort));
+  }
+
+  // The link to the service worker is gone. Reached from onDisconnect AND from
+  // a failed postMessage (Chrome throws "Attempting to use a disconnected port
+  // object" in the window before onDisconnect has been delivered), so it must be
+  // idempotent: whichever comes second finds the port already replaced.
+  function portLost(lostPort) {
+    if (port !== lostPort) return; // an older, already replaced port
+    port = null;
+    // The service worker was recycled (or the extension reloaded) while a
+    // request may have been in flight. That reply will never arrive, so the
+    // request must be re-issued - otherwise the panel stays on "thinking…"
+    // until the board happens to change.
+    linkLost();
+    setTimeout(() => { if (!port && extensionAlive()) connect(); }, 400);
+  }
+
+  // Every message to the service worker goes through here. Returns true when
+  // the message was handed to the port, false when there is no usable link
+  // (no port, or the port turned out to be dead; the link is then reset and
+  // re-established, and the caller's request will be re-issued on a later tick).
+  function postToPort(msg) {
+    const p = port;
+    if (!p) return false;
+    try {
+      p.postMessage(msg);
+      return true;
+    } catch (_) {
+      portLost(p);
+      return false;
+    }
+  }
+
+  function linkLost() {
+    requested = false;
+    expectKey = '';
+    ponderKey = '';
+    reqId++;
+    // An unsent move belongs to a request that is gone; a submitted move is
+    // kept so its result can still be confirmed from the board.
+    if (autoPlayPending && !autoPlayPending.sent) cancelAutoPlay();
+  }
+
+  function extensionAlive() {
+    try { return !!(chrome && chrome.runtime && chrome.runtime.id); } catch (_) { return false; }
+  }
+
+  // After the extension is reloaded/updated this orphaned content script keeps
+  // running. Stop it and remove its UI so it neither burns CPU nor leaves a
+  // dead panel next to the freshly injected one.
+  function shutdownOrphan() {
+    if (pollTimer !== null) clearInterval(pollTimer);
+    pollTimer = null;
+    cancelAutoPlay();
+    if (overlayEl) { try { overlayEl.remove(); } catch (_) {} overlayEl = null; }
+    removePanel();
+    port = null;
   }
 
   function onEngineMsg(m) {
     if (!m) return;
     if (m.type === 'error') {
+      // Ignore the error of an obsolete request (it carries that request's id).
+      if (typeof m.id === 'number' && m.id !== reqId) return;
+      // Exponential back-off. Retrying on the very next tick (every 20 ms)
+      // would hammer a failing engine / bad position in a tight loop.
+      errorStreak++;
+      retryNotBefore = Date.now() + Math.min(30000, 1000 * Math.pow(2, errorStreak - 1));
       requested = false;
       setStatus('engine error: ' + m.message);
       return;
@@ -825,7 +1341,9 @@
     if (m.id !== reqId || !boardRef) return;
     if (m.type === 'ponder-status') {
       if (SF && m.key && m.key === ponderKey && oppLabel) {
-        setStatus(oppLabel + ' · ponder ' + m.done + '/' + m.total);
+        const note = autoPlayNotice && currentFenRef &&
+          autoPlayFenShowsPlacement(currentFenRef, autoPlayNoticePlacement) ? autoPlayNotice + ' · ' : '';
+        setStatus(note + oppLabel + ' · ponder ' + m.done + '/' + m.total);
       }
       return;
     }
@@ -854,7 +1372,12 @@
       if (best.scoreType === 'mate') sc = 'M' + best.score;
       else if (typeof best.score === 'number') sc = ((best.score > 0 ? '+' : '') + (best.score / 100).toFixed(1));
       const d = best.depth ? 'd' + best.depth + ' ' : '';
-      setStatus(d + 'BEST ' + fmtMove(best.move) + (sc ? ' (' + sc + ')' : '') + (m.cached ? ' ⚡' : ''));
+      if (m.type === 'best') errorStreak = 0;
+      const phase = m.type === 'info' ? 'LIVE ' : 'BEST ';
+      const historyNote = m.historyFallback ? ' · FEN only (history reset)' : '';
+      setStatus(d + phase + fmtMove(best.move) + (sc ? ' (' + sc + ')' : '') +
+        (m.cached ? ' ⚡' : '') + historyNote);
+      if (m.type === 'best') maybeAutoPlayBestMove(best.move, m);
     }
   }
 
@@ -865,7 +1388,12 @@
     reqId++;
     expectKey = '';
     ponderKey = '';
-    if (port) port.postMessage({ type: 'stop-all' });
+    myColorRef = null;
+    autoTurnReliableRef = false;
+    autoPlayNotice = '';
+    autoPlayNoticePlacement = '';
+    cancelAutoPlay();
+    postToPort({ type: 'stop-all' });
     clearOverlay();
   }
 
@@ -883,18 +1411,24 @@
   }
 
   function detectTurnFromDom(myColor, snap) {
-    // Lichess clocks: side with .running is about to move / is active
+    // The bottom clock belongs to the side drawn at the bottom of the board,
+    // i.e. White on an unflipped board and Black on a flipped one. That is a
+    // property of the board orientation, NOT of the "Me:" setting: with
+    // Me=white on a flipped board, the bottom clock is Black's.
+    const bottomColor = snap && snap.flipped ? 'b' : 'w';
+    const topColor = bottomColor === 'w' ? 'b' : 'w';
+    // Lichess clocks: side with .running is the side to move
     if (SITE === 'lichess') {
       const bottomRunning = document.querySelector('.rclock-bottom.running, .rclock.running.rclock-bottom');
       const topRunning = document.querySelector('.rclock-top.running, .rclock.running.rclock-top');
-      if (bottomRunning && !topRunning) return myColor; // bottom = me
-      if (topRunning && !bottomRunning) return myColor === 'w' ? 'b' : 'w';
+      if (bottomRunning && !topRunning) return bottomColor;
+      if (topRunning && !bottomRunning) return topColor;
     }
     if (SITE === 'chesscom') {
       const clockBottom = document.querySelector('.clock-bottom.clock-player-turn, .clock-bottom.turn');
       const clockTop = document.querySelector('.clock-top.clock-player-turn, .clock-top.turn');
-      if (clockBottom && !clockTop) return myColor;
-      if (clockTop && !clockBottom) return myColor === 'w' ? 'b' : 'w';
+      if (clockBottom && !clockTop) return bottomColor;
+      if (clockTop && !clockBottom) return topColor;
     }
     if (snap.plies !== null) {
       return snap.plies % 2 === 0 ? 'w' : 'b';
@@ -906,7 +1440,12 @@
   // Main loop
   // ======================================================================
   function tick() {
+    if (!extensionAlive()) { shutdownOrphan(); return; }
+    // Idle (no Auto Play): sample the page less often to keep CPU low.
+    tickCount = (tickCount + 1) % IDLE_POLL_DIVISOR;
+    if (!settings.autoPlay && tickCount !== 0) return;
     if (!isSupportedPage()) {
+      cancelAutoPlay();
       removePanel();
       clearOverlay();
       cachedBoardEl = null;
@@ -914,16 +1453,21 @@
     }
 
     let board = cachedBoardEl;
-    if (!board || !document.documentElement.contains(board)) {
+    if (!board || !document.documentElement.contains(board) || !isVisibleBoardCandidate(board)) {
       board = findBoard();
       cachedBoardEl = board;
     }
-    if (!board) return;
+    if (!board) {
+      clearOverlay();
+      setStatus('waiting for visible board');
+      return;
+    }
 
     ensurePanel();
     loadOpeningsBook();
 
     if (!settings.on) {
+      cancelAutoPlay();
       setStatus('off');
       return;
     }
@@ -936,6 +1480,12 @@
     const snap = readBoard(board);
     boardRef = board;
     flippedRef = snap.flipped;
+    if (snap.flipped === null || snap.flipped === undefined) {
+      clearOverlay();
+      setStatus('board orientation unknown · waiting');
+      requested = true;
+      return;
+    }
     if (overlayEl && overlayEl.style.display !== 'none') placeOverlay(board, overlayEl);
 
     // Prefer page FEN when available (analysis boards)
@@ -968,26 +1518,36 @@
     const pageFenKey = pageFen ? pageFen.trim().split(/\s+/).join(' ') : '';
     const key = [placement, snap.plies, snap.hl.map((h) => h.f + '' + h.r).join(','), snap.flipped, settings.color, pageFenKey].join('|');
     if (key !== lastKey) {
+      // An unsent move belongs to the old board and must be discarded. A move
+      // already submitted is retained briefly so its resulting position can be
+      // confirmed below.
+      if (autoPlayPending && !autoPlayPending.sent) cancelAutoPlay();
       lastKey = key;
       stable = 0;
       requested = false;
+      myColorRef = null;
+      autoTurnReliableRef = false;
       reqId++; // invalidate in-flight engine replies
       expectKey = '';
       ponderKey = '';
-      if (port) port.postMessage({ type: 'stop' });
+      postToPort({ type: 'stop' });
       clearOverlay();
       return;
     }
     stable++;
-    if (stable < 2 || requested) {
+    // In Auto Play, the position-change sample plus one confirming sample
+    // is enough; standard analysis retains the more conservative third sample.
+    const requiredStableSamples = settings.autoPlay ? 1 : 2;
+    if (stable < requiredStableSamples || requested || Date.now() < retryNotBefore) {
       if (overlayEl && overlayEl.style.display !== 'none') placeOverlay(board, overlayEl);
       return;
-    } // two matching samples: roughly 70 ms, rather than the old ~1 s delay
+    } // Auto Play confirms quickly; standard analysis keeps an extra stability sample.
 
     let myColor;
     if (settings.color === 'white') myColor = 'w';
     else if (settings.color === 'black') myColor = 'b';
     else myColor = snap.flipped ? 'b' : 'w';
+    myColorRef = myColor;
 
     if (!(findKing(snap.g, 'w') && findKing(snap.g, 'b'))) {
       setStatus('no kings');
@@ -995,12 +1555,24 @@
       return;
     }
 
-    // Turn detection priority: page FEN > clocks/DOM > ply parity > plausible(myColor)
+    // Visible page FEN is authoritative, but if the active clock independently
+    // identifies the opposite side, do not silently mix two positions.
+    const domTurn = detectTurnFromDom(myColor, snap);
     let turn = null;
+    let turnReliable = false;
     if (pageParsed && pageParsed.turn) {
+      if (domTurn && domTurn !== pageParsed.turn) {
+        clearOverlay();
+        setOpening('');
+        setStatus('turn conflict · waiting for page to settle');
+        requested = true;
+        return;
+      }
       turn = pageParsed.turn;
+      turnReliable = true;
     } else {
-      turn = detectTurnFromDom(myColor, snap);
+      turn = domTurn;
+      turnReliable = !!domTurn;
     }
     if (!turn) {
       const myTurnPlausible = plausible(snap.g, myColor);
@@ -1017,11 +1589,24 @@
         return;
       }
     }
+    // Autoplay is stricter than analysis: it requires an authoritative FEN,
+    // active clock, or selected-ply signal. King-safety inference alone is not
+    // enough evidence to submit a move on a live board.
+    autoTurnReliableRef = turnReliable && turn === myColor;
+
+    if (!plausible(snap.g, turn)) {
+      clearOverlay();
+      setOpening('');
+      setStatus('inconsistent board / turn · waiting for stable position');
+      requested = true;
+      return;
+    }
 
     const clocks = pageParsed
       ? { halfmove: pageParsed.halfmove, fullmove: pageParsed.fullmove }
       : deriveClocks(snap.plies);
-    const fen = pageParsed && pageParsed.fenParts
+    const fenIsAuthoritative = !!(pageParsed && pageParsed.fenParts);
+    let fen = fenIsAuthoritative
       ? pageFen
       : buildFen(snap.g, turn, rights, snap.hl, clocks.halfmove, clocks.fullmove);
     let currentPly;
@@ -1030,8 +1615,9 @@
     else if (lastHistoryFen && SF && SF.positionKey(lastHistoryFen) !== SF.positionKey(fen) && lastHistoryPly !== null) {
       currentPly = lastHistoryPly + 1;
     } else currentPly = lastHistoryPly;
-    updateHistory(fen, currentPly);
+    fen = updateHistory(fen, currentPly, fenIsAuthoritative);
     currentFenRef = fen;
+    confirmAutoPlayPosition(fen);
     const positionCmd = buildPositionCommand(fen);
 
     // If DOM says opponent to move, analyse likely replies in the background.
@@ -1040,14 +1626,19 @@
       if (op) setOpening((op.eco ? op.eco + ' · ' : '') + op.name);
       else setOpening('');
       oppLabel = 'opp (me:' + myColor + ' flip:' + (snap.flipped ? '1' : '0') + ')';
-      setStatus(oppLabel);
+      const autoNote = autoPlayNotice && SF && autoPlayFenShowsPlacement(fen, autoPlayNoticePlacement)
+        ? autoPlayNotice + ' · ' : '';
+      setStatus(autoNote + oppLabel);
       requested = true;
       if (SF) {
         const pk = SF.positionKey(fen);
         if (pk) {
           ponderKey = pk;
-          port.postMessage({ type: 'ponder', id: reqId, fen, positionCmd });
-          setStatus(oppLabel + ' · pondering');
+          if (postToPort({ type: 'ponder', id: reqId, fen, positionCmd, autoPlay: !!settings.autoPlay })) {
+            setStatus(autoNote + oppLabel + ' · pondering');
+          } else {
+            setStatus('no engine link');
+          }
         }
       }
       return;
@@ -1061,20 +1652,22 @@
 
     // Unambiguous opening-book continuation: show immediately, no engine wait.
     const bm = bookMoveFor(fen);
-    if (bm) {
+    if (bm && !settings.autoPlay) {
       expectKey = '';
       ponderKey = '';
-      port.postMessage({ type: 'stop-all' });
+      postToPort({ type: 'stop-all' });
       paintLines(board, snap.flipped, [{ move: bm.move }]);
-      setStatus('BOOK BEST ' + fmtMove(bm.move));
+      setStatus('BOOK PATH ' + fmtMove(bm.move));
       return;
     }
 
     expectKey = (SF && SF.positionKey(fen)) || '*';
     setStatus('thinking… me:' + myColor);
-    port.postMessage({ type: 'analyze', id: reqId, fen, positionCmd });
+    if (!postToPort({ type: 'analyze', id: reqId, fen, positionCmd, autoPlay: !!settings.autoPlay })) {
+      setStatus('no engine link');
+    }
   }
 
-  setInterval(tick, POLL_MS);
+  pollTimer = setInterval(tick, POLL_MS);
   loadOpeningsBook();
 })();

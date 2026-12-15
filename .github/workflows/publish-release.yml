@@ -1,0 +1,108 @@
+name: Validate and publish SF19 release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sf19-release-publish
+  cancel-in-progress: false
+
+jobs:
+  validate-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out default branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Normalize repository layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p engine
+          git mv stockfish-19-lite-single.js engine/stockfish-19-lite-single.js
+          git mv stockfish-19-lite-single.wasm engine/stockfish-19-lite-single.wasm
+          git rm -f README.txt README-tests.txt SF19_Assist_Bot_Puzzle_Live.zip
+          git rm -f --ignore-unmatch book_stats.js fullstack.js harness.js t1_perft.js t2_engine.js t3_openings.js t4_platform.js t5_memory.js
+
+      - name: Rebuild opening database deterministically
+        run: node tools/build_alien_book.js
+
+      - name: Check JavaScript syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check background.js
+          node --check chesslib.js
+          node --check content.js
+          node --check offscreen.js
+          node --check engine/stockfish-19-lite-single.js
+          find tests tools -type f -name '*.js' -print0 | while IFS= read -r -d '' file; do node --check "$file"; done
+
+      - name: Run test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tests/t1_perft.js
+          node tests/book_stats.js
+          node tests/t2_offscreen_fake.js
+          node tests/t3_offscreen_real.js
+          node tests/t4_fullstack.js
+          node --expose-gc tests/t5_memory.js
+          node tests/t6_background_order.js
+          node tests/t7_book_path_real.js
+          node tests/t8_autoplay_fullstack.js
+          node tests/t9_fast_autoplay_real.js
+          node tests/t10_regressions_v211.js
+          node tests/t11_background_engine_resilience.js
+          node tests/t12_regressions_v212.js
+          node tests/t13_alien_gambit_book.js
+
+      - name: Commit generated opening data and repository cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: prepare SF19 Assist v2.12.0 release"
+            git push origin HEAD:main
+          fi
+
+      - name: Build installable extension archive
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./manifest.json').version")"
+          ARCHIVE="SF19_Assist_v${VERSION}.zip"
+          zip -q -r "$ARCHIVE" manifest.json README.md background.js chesslib.js content.js offscreen.html offscreen.js openings.json engine
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.package.outputs.version }}
+          target_commitish: main
+          name: SF19 Assist v${{ steps.package.outputs.version }}
+          body_path: CHANGELOG.md
+          files: ${{ steps.package.outputs.archive }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

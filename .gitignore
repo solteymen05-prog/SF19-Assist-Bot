@@ -1,0 +1,12 @@
+# Node / local tooling
+node_modules/
+npm-debug.log*
+*.log
+.DS_Store
+Thumbs.db
+
+# Local build output
+/dist/
+*.zip
+*.crx
+*.pem
